@@ -91,6 +91,7 @@
   .bal-sub { font-size: 11px; margin-top: 2px; font-weight: 600; line-height: 1.3; }
   .bal-ok { color: var(--success); }
   .bal-off { color: var(--plateau); }
+  .bal-ratio { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.3; overflow-wrap: normal; }
   .bal-note { font-size: 13px; color: var(--muted); margin: 0 2px 12px; line-height: 1.4; }
   .pr-star { color: var(--aging); font-size: 16px; margin-left: 3px; vertical-align: 4px; }
 
@@ -820,7 +821,7 @@ function buildPRs(data) {
         <div class="pill-row" id="balance-base-pills">
           ${BALANCE_MODES.map(b => `<button class="mode-pill${b.key === balanceBase ? ' active' : ''}" data-mode="${b.key}" onclick="setBalanceBase('${b.key}')">${b.key}</button>`).join('')}
         </div>
-        <div id="balance-note">${buildBalanceNote()}</div>
+        <div id="balance-note">${buildBalanceNote(data)}</div>
       </div>
       <div id="pr-controls-best" style="display:${prView === 'best' ? 'block' : 'none'}">
         <div class="pill-row" id="pr-mode-pills">
@@ -907,67 +908,123 @@ function buildPRTables(data, mode) {
   return sections || `<div class="section" style="color:var(--muted);font-size:13px;">No PRs in this mode yet.</div>`;
 }
 
-// Balance view: is each machine's weight in line across modes? The training
-// program sets each mode as a share of max strength. The chosen base mode's
-// latest weight implies a max, which gives a target for the other two modes.
+// Balance view: is each machine's weight in line across modes? The eGym program's
+// fixed shares (45/68/73% of max) don't match how the machines behave in practice,
+// so the ratios are learned from your own history instead: each Eccentric or
+// Isokinetic session is compared with the nearest Adaptive session on the same
+// machine. The chosen base mode's latest weight × those ratios gives the targets.
 const BALANCE_MODES = [
-  { key: 'Eccentric',  pct: 0.45, match: m => m === 'Eccentric' },
-  { key: 'Adaptive',   pct: 0.68, match: m => /adaptiv/i.test(m) },
-  { key: 'Isokinetic', pct: 0.73, match: m => /isokinet/i.test(m) },
+  { key: 'Eccentric',  match: m => m === 'Eccentric' },
+  { key: 'Adaptive',   match: m => /adaptiv/i.test(m) },
+  { key: 'Isokinetic', match: m => /isokinet/i.test(m) },
 ];
+const BALANCE_REF = 'Adaptive';  // ratios are expressed relative to this mode
+const BALANCE_PAIR_DAYS = 21;     // only compare sessions this close together
+const BALANCE_MIN_PAIRS = 3;      // fewer pairs on a machine → use your overall ratio
 const BALANCE_OK = 0.05; // within ±5% of target counts as on track; beyond that is off
 
-// machine → mode key → heaviest set of the latest session in that mode
-function balanceSnapshot(data) {
+// machine → mode key → [{ t, date, weight }], one entry per session (heaviest set), oldest first
+function balanceSessions(data) {
   const out = {};
   data.forEach(r => {
     if (!(r.weight > 0)) return;
     const bm = BALANCE_MODES.find(b => b.match(r.mode));
     const dt = parseDate(r.date);
     if (!bm || !dt) return;
-    const t = dt.getTime();
-    const modes = (out[r.machine] ||= {});
-    const cur = modes[bm.key];
-    if (!cur || t > cur.t) modes[bm.key] = { t, date: r.date, weight: r.weight };
-    else if (t === cur.t && r.weight > cur.weight) cur.weight = r.weight;
+    const byDate = ((out[r.machine] ||= {})[bm.key] ||= {});
+    const cur = byDate[r.date];
+    if (!cur || r.weight > cur.weight) byDate[r.date] = { t: dt.getTime(), date: r.date, weight: r.weight };
   });
+  Object.values(out).forEach(modes => Object.keys(modes).forEach(k => {
+    modes[k] = Object.values(modes[k]).sort((a, b) => a.t - b.t);
+  }));
   return out;
 }
 
-const fmtKg = v => String(Math.round(v * 10) / 10);
+const median = xs => {
+  const s = [...xs].sort((a, b) => a - b), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
 
-function balanceCell(entry, bm, base, baseEntry) {
+// { overall: { mode: ratio }, byMachine: { machine: { mode: { r, own } } } }, ratio = weight ÷ Adaptive weight
+function balanceRatios(sessions) {
+  const maxGap = BALANCE_PAIR_DAYS * 86400000;
+  const pairs = {}; // machine → mode → [ratio]
+  const all = {};   // mode → [ratio]
+  Object.entries(sessions).forEach(([machine, modes]) => {
+    const ref = modes[BALANCE_REF];
+    if (!ref) return;
+    BALANCE_MODES.forEach(({ key }) => {
+      if (key === BALANCE_REF || !modes[key]) return;
+      modes[key].forEach(s => {
+        let best = null;
+        ref.forEach(a => { const gap = Math.abs(a.t - s.t); if (gap <= maxGap && (!best || gap < best.gap)) best = { gap, w: a.weight }; });
+        if (!best) return;
+        const r = s.weight / best.w;
+        ((pairs[machine] ||= {})[key] ||= []).push(r);
+        (all[key] ||= []).push(r);
+      });
+    });
+  });
+  const overall = { [BALANCE_REF]: 1 };
+  BALANCE_MODES.forEach(({ key }) => { if (all[key]) overall[key] = median(all[key]); });
+  const byMachine = {};
+  Object.keys(sessions).forEach(machine => {
+    const m = (byMachine[machine] = { [BALANCE_REF]: { r: 1, own: true } });
+    BALANCE_MODES.forEach(({ key }) => {
+      if (key === BALANCE_REF) return;
+      const p = pairs[machine]?.[key] || [];
+      if (p.length >= BALANCE_MIN_PAIRS) m[key] = { r: median(p), own: true };
+      else if (overall[key]) m[key] = { r: overall[key], own: false };
+    });
+  });
+  return { overall, byMachine };
+}
+
+const fmtKg = v => String(Math.round(v * 10) / 10);
+const fmtPct = r => `${Math.round(r * 100)}%`;
+
+function balanceCell(entry, bm, base, baseEntry, ratios) {
   if (!entry) return '<td><span class="pr-empty">—</span></td>';
   const date = `<div class="pr-date ${dateClass(entry.date)}">${formatDateShort(entry.date)}</div>`;
   let sub = '';
-  if (bm.key === base.key) {
-    sub = `<div class="bal-sub" style="color:var(--muted)">max ≈ ${fmtKg(entry.weight / base.pct)}</div>`;
-  } else if (baseEntry) {
-    const target = baseEntry.weight / base.pct * bm.pct;
-    const diff = entry.weight - target;
-    const off = Math.abs(diff) / target;
+  if (bm.key !== base.key && baseEntry && ratios[bm.key] && ratios[base.key]) {
+    const target = baseEntry.weight / ratios[base.key].r * ratios[bm.key].r;
+    const off = Math.abs(entry.weight - target) / target;
     const cls = off <= BALANCE_OK ? 'bal-ok' : 'bal-off';
     sub = `<div class="bal-sub ${cls}">→ ${fmtKg(target)}</div>`;
   }
   return `<td><div class="pr-weight">${fmtKg(entry.weight)}</div>${sub}${date}</td>`;
 }
 
-function buildBalanceNote() {
-  const pcts = BALANCE_MODES.map(b => `${b.key} ${Math.round(b.pct * 100)}%`).join(', ');
-  return `<div class="bal-note">${pcts}. <span class="bal-ok">Green</span> within ±${BALANCE_OK * 100}%, <span class="bal-off">red</span> beyond.</div>`;
+// Under each machine name: that machine's own Ecc/Iso ratio to Adaptive ("~" = too few sessions, using your average)
+function balanceRatioLine(ratios) {
+  const parts = BALANCE_MODES.filter(b => b.key !== BALANCE_REF && ratios[b.key])
+    .map(b => `${b.key.slice(0, 3)} ${ratios[b.key].own ? '' : '~'}${fmtPct(ratios[b.key].r)}`);
+  return parts.length ? `<div class="bal-ratio">${parts.join(' · ')}</div>` : '';
+}
+
+function buildBalanceNote(data) {
+  const { overall } = balanceRatios(balanceSessions(data));
+  const parts = BALANCE_MODES.filter(b => b.key !== BALANCE_REF && overall[b.key])
+    .map(b => `${b.key} ≈ ${fmtPct(overall[b.key])}`);
+  const mine = parts.length ? `Your real weights vs ${BALANCE_REF}: ${parts.join(', ')}. ` : '';
+  return `<div class="bal-note">${mine}Per machine under its name (~ = few sessions, using your average). <span class="bal-ok">Green</span> within ±${BALANCE_OK * 100}%, <span class="bal-off">red</span> beyond.</div>`;
 }
 
 function buildBalanceTables(data, baseKey) {
   const base = BALANCE_MODES.find(b => b.key === baseKey);
-  const snap = balanceSnapshot(data);
-  const groups = groupMachines(Object.keys(snap));
+  const sessions = balanceSessions(data);
+  const { byMachine } = balanceRatios(sessions);
+  const groups = groupMachines(Object.keys(sessions));
   const head = BALANCE_MODES.map(b => `<th class="${b.key === base.key ? 'bal-base' : ''}">${b.key.slice(0, 3)}</th>`).join('');
 
   const sections = groups.map(group => {
     const rows = group.machines.map(machine => {
-      const modes = snap[machine];
-      const cells = BALANCE_MODES.map(bm => balanceCell(modes[bm.key], bm, base, modes[base.key])).join('');
-      return `<tr><td>${machine}</td>${cells}</tr>`;
+      const latest = Object.fromEntries(Object.entries(sessions[machine]).map(([k, list]) => [k, list[list.length - 1]]));
+      const ratios = byMachine[machine];
+      const cells = BALANCE_MODES.map(bm => balanceCell(latest[bm.key], bm, base, latest[base.key], ratios)).join('');
+      return `<tr><td>${machine}${balanceRatioLine(ratios)}</td>${cells}</tr>`;
     }).join('');
     if (!rows) return '';
     return `
